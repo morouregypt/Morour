@@ -15,11 +15,6 @@ services:
         generateValue: true
       - key: ENVIRONMENT
         value: production
-  - type: pserv
-    name: morour-db
-    runtime: docker
-    plan: free
-    envVars: []
 databases:
   - name: morour-db
     plan: free
