@@ -1,22 +1,59 @@
 import os, secrets, hashlib, sqlite3, time, html
 from pathlib import Path
+from contextlib import contextmanager
 from fastapi import FastAPI, Request, Form, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 from passlib.context import CryptContext
+from psycopg import connect
+from psycopg.rows import dict_row
+from psycopg.errors import UniqueViolation
 import qrcode
 from io import BytesIO
 import base64
 
 BASE = Path(__file__).parent
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB = Path(os.getenv("DATABASE_PATH", str(BASE / "morour.db")))
-DB.parent.mkdir(parents=True, exist_ok=True)
+if not DATABASE_URL:
+    DB.parent.mkdir(parents=True, exist_ok=True)
 SECRET = os.getenv("MOROUR_SECRET", "CHANGE_THIS_SECRET_BEFORE_DEPLOYMENT")
+if SECRET == "CHANGE_THIS_SECRET_BEFORE_DEPLOYMENT" and os.getenv("ENVIRONMENT") == "production":
+    raise RuntimeError("Set a unique MOROUR_SECRET in production.")
 pwd = CryptContext(schemes=["bcrypt"], deprecated="auto")
 app = FastAPI(title="MOROUR QR")
 app.add_middleware(SessionMiddleware, secret_key=SECRET, https_only=os.getenv("ENVIRONMENT", "development") == "production", same_site="lax")
 app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
+
+class PgAdapter:
+    def __init__(self, conn):
+        self.conn = conn
+    def execute(self, sql, params=()):
+        return self.conn.execute(sql.replace("?", "%s"), params)
+    def executescript(self, script):
+        for statement in script.split(";"):
+            if statement.strip():
+                self.conn.execute(statement)
+
+@contextmanager
+def db():
+    if DATABASE_URL:
+        # Render may provide postgres://; psycopg accepts postgresql://.
+        url = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+        with connect(url, row_factory=dict_row, connect_timeout=10) as conn:
+            yield PgAdapter(conn)
+    else:
+        conn = sqlite3.connect(DB)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 @app.middleware("http")
 async def security_headers(request, call_next):
@@ -31,30 +68,44 @@ async def security_headers(request, call_next):
 def esc(value):
     return html.escape(str(value or ""), quote=True)
 
-def db():
-    c = sqlite3.connect(DB)
-    c.row_factory = sqlite3.Row
-    return c
-
 def init():
     with db() as c:
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS users(
-          id INTEGER PRIMARY KEY, phone TEXT UNIQUE NOT NULL,
-          password_hash TEXT NOT NULL, created_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS vehicles(
-          id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
-          plate TEXT NOT NULL, nickname TEXT DEFAULT '',
-          qr_token_hash TEXT UNIQUE NOT NULL, active INTEGER DEFAULT 1,
-          created_at INTEGER NOT NULL,
-          FOREIGN KEY(user_id) REFERENCES users(id)
-        );
-        CREATE TABLE IF NOT EXISTS audit(
-          id INTEGER PRIMARY KEY, vehicle_id INTEGER, event TEXT NOT NULL,
-          created_at INTEGER NOT NULL
-        );
-        """)
+        if DATABASE_URL:
+            c.executescript("""
+            CREATE TABLE IF NOT EXISTS users(
+              id BIGSERIAL PRIMARY KEY, phone TEXT UNIQUE NOT NULL,
+              password_hash TEXT NOT NULL, created_at BIGINT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS vehicles(
+              id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id),
+              plate TEXT NOT NULL, nickname TEXT DEFAULT '',
+              qr_token_hash TEXT UNIQUE NOT NULL, active SMALLINT DEFAULT 1,
+              created_at BIGINT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS audit(
+              id BIGSERIAL PRIMARY KEY, vehicle_id BIGINT REFERENCES vehicles(id),
+              event TEXT NOT NULL, created_at BIGINT NOT NULL
+            );
+            """)
+        else:
+            c.executescript("""
+            CREATE TABLE IF NOT EXISTS users(
+              id INTEGER PRIMARY KEY, phone TEXT UNIQUE NOT NULL,
+              password_hash TEXT NOT NULL, created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS vehicles(
+              id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
+              plate TEXT NOT NULL, nickname TEXT DEFAULT '',
+              qr_token_hash TEXT UNIQUE NOT NULL, active INTEGER DEFAULT 1,
+              created_at INTEGER NOT NULL,
+              FOREIGN KEY(user_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS audit(
+              id INTEGER PRIMARY KEY, vehicle_id INTEGER, event TEXT NOT NULL,
+              created_at INTEGER NOT NULL,
+              FOREIGN KEY(vehicle_id) REFERENCES vehicles(id)
+            );
+            """)
 init()
 
 def current_user(request):
@@ -117,10 +168,10 @@ def register(request: Request, phone: str=Form(...), password: str=Form(...)):
         raise HTTPException(400, "بيانات التسجيل غير صحيحة")
     try:
         with db() as c:
-            cur = c.execute("INSERT INTO users(phone,password_hash,created_at) VALUES(?,?,?)",
+            cur = c.execute("INSERT INTO users(phone,password_hash,created_at) VALUES(?,?,?) RETURNING id",
                             (phone, pwd.hash(password), int(time.time())))
-            uid = cur.lastrowid
-    except sqlite3.IntegrityError:
+            uid = cur.fetchone()["id"]
+    except (sqlite3.IntegrityError, UniqueViolation):
         raise HTTPException(409, "رقم الموبايل مسجل بالفعل")
     request.session.clear()
     request.session["uid"] = uid
@@ -142,9 +193,9 @@ def add_vehicle(request: Request, plate: str=Form(...), nickname: str=Form("")):
     token = secrets.token_urlsafe(32)
     digest = hashlib.sha256(token.encode()).hexdigest()
     with db() as c:
-        cur = c.execute("INSERT INTO vehicles(user_id,plate,nickname,qr_token_hash,created_at) VALUES(?,?,?,?,?)",
+        cur = c.execute("INSERT INTO vehicles(user_id,plate,nickname,qr_token_hash,created_at) VALUES(?,?,?,?,?) RETURNING id",
                         (u["id"], plate, nickname.strip()[:60], digest, int(time.time())))
-        vid = cur.lastrowid
+        vid = cur.fetchone()["id"]
     request.session["new_token"] = token
     return RedirectResponse(f"/vehicle/{vid}", 303)
 
@@ -213,4 +264,6 @@ def lookup(request: Request):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "database": "sqlite", "government_integration": False}
+    with db() as c:
+        c.execute("SELECT 1").fetchone()
+    return {"status": "ok", "database": "postgresql" if DATABASE_URL else "sqlite", "government_integration": False}
